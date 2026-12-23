@@ -175,7 +175,33 @@ async function fetchRadar() {
     }
 }
 
-// Serve static files without caching.
+// Radar image endpoint.
+// Keep this route BEFORE express.static so the image gets its own cache policy.
+app.get('/radar-latest.png', (req, res) => {
+    if (!fs.existsSync(IMAGE_PATH)) {
+        return res.status(404).send('Image not found yet.');
+    }
+
+    // The radar image is regenerated every 10 minutes.
+    // Cache it for 5 minutes, then revalidate using ETag / Last-Modified.
+    res.setHeader('Cache-Control', 'public, max-age=300, stale-while-revalidate=60');
+
+    res.sendFile(IMAGE_PATH, {
+        cacheControl: false,
+        etag: true,
+        lastModified: true
+    }, (err) => {
+        if (err) {
+            console.error('Error sending radar image:', err);
+            if (!res.headersSent) {
+                res.status(err.statusCode || 500).end();
+            }
+        }
+    });
+});
+
+// Serve the remaining static files without caching.
+// The radar image is handled by the dedicated route above.
 app.use(express.static(__dirname, {
     setHeaders: (res) => {
         res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
@@ -183,19 +209,6 @@ app.use(express.static(__dirname, {
         res.setHeader('Expires', '0');
     }
 }));
-
-// Radar image endpoint.
-app.get('/radar-latest.png', (req, res) => {
-    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
-    res.setHeader('Pragma', 'no-cache');
-    res.setHeader('Expires', '0');
-
-    if (fs.existsSync(IMAGE_PATH)) {
-        res.sendFile(IMAGE_PATH);
-    } else {
-        res.status(404).send('Image not found yet.');
-    }
-});
 
 // Manual update endpoint.
 app.get('/update', async (req, res) => {
