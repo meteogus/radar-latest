@@ -5,6 +5,7 @@ const fs = require('fs');
 const path = require('path');
 const { createCanvas, loadImage } = require('canvas');
 const cron = require('node-cron');
+const sharp = require('sharp');
 
 const app = express();
 const PORT = process.env.PORT || 10000;
@@ -89,7 +90,7 @@ async function fetchRadar() {
             throw new Error('Invalid crop size');
         }
 
-        // Original dimensions are preserved.
+        // Preserve original dimensions.
         const canvas = createCanvas(
             croppedWidth,
             croppedHeight
@@ -127,26 +128,54 @@ async function fetchRadar() {
             30
         );
 
-        // Maximum PNG compression without resizing.
-        const imageBuffer = canvas.toBuffer('image/png', {
+        // Original PNG.
+        const originalBuffer = canvas.toBuffer('image/png', {
             compressionLevel: 9
         });
 
-        const imageSizeKB = imageBuffer.length / 1024;
+        let imageBuffer = originalBuffer;
+
+        // Try PNG palette optimization.
+        // Dimensions remain unchanged.
+        for (let quality = 95; quality >= 80; quality -= 5) {
+
+            const optimized = await sharp(originalBuffer)
+                .png({
+                    palette: true,
+                    quality: quality,
+                    effort: 10,
+                    compressionLevel: 9
+                })
+                .toBuffer();
+
+            console.log(
+                `PNG optimization quality ${quality}: ` +
+                `${(optimized.length / 1024).toFixed(1)} KB`
+            );
+
+            if (optimized.length <= MAX_IMAGE_BYTES) {
+                imageBuffer = optimized;
+                break;
+            }
+        }
 
         console.log(
-            `Radar image: ${imageSizeKB.toFixed(1)} KB ` +
-            `(${canvas.width}x${canvas.height}).`
+            `Final radar image: ` +
+            `${(imageBuffer.length / 1024).toFixed(1)} KB`
+        );
+
+        console.log(
+            `Dimensions: ${canvas.width}x${canvas.height}`
         );
 
         if (imageBuffer.length > MAX_IMAGE_BYTES) {
             console.warn(
-                'WARNING: Image exceeds 500 KB. ' +
-                'Original dimensions preserved.'
+                '500 KB target not achieved. ' +
+                'Keeping the best available PNG.'
             );
         }
 
-        // Save the image atomically.
+        // Save atomically.
         const tempPath = `${IMAGE_PATH}.tmp`;
 
         await fs.promises.writeFile(tempPath, imageBuffer);
@@ -185,8 +214,8 @@ async function fetchRadar() {
 
 // Radar image endpoint.
 // Browser cache: 5 minutes.
-// Express handles ETag and Last-Modified.
 app.get('/radar-latest.png', (req, res) => {
+
     if (!fs.existsSync(IMAGE_PATH)) {
         return res.status(404).send('Image not found yet.');
     }
@@ -203,6 +232,7 @@ app.get('/radar-latest.png', (req, res) => {
 app.use(express.static(__dirname, {
     index: false,
     setHeaders: (res, filePath) => {
+
         if (path.basename(filePath) !== 'radar-latest.png') {
             res.setHeader(
                 'Cache-Control',
@@ -214,6 +244,7 @@ app.use(express.static(__dirname, {
 
 // Manual update endpoint.
 app.get('/update', async (req, res) => {
+
     if (isFetching) {
         return res.status(429).send(
             'Radar update already in progress.'
@@ -233,12 +264,16 @@ app.get('/update', async (req, res) => {
 
 // Automatic update every 10 minutes.
 cron.schedule('*/10 * * * *', () => {
+
     console.log('10-minute radar update triggered.');
+
     fetchRadar();
 });
 
 // Start server.
 app.listen(PORT, () => {
+
     console.log(`Server running on port ${PORT}`);
+
     fetchRadar();
 });
