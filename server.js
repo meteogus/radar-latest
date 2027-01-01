@@ -11,12 +11,13 @@ const PORT = process.env.PORT || 10000;
 
 const IMAGE_PATH = path.join(__dirname, 'radar-latest.png');
 const CROP_BOTTOM_PX = 70;
+const MAX_IMAGE_BYTES = 500 * 1024;
 
 let isFetching = false;
 
 async function fetchRadar() {
     if (isFetching) {
-        console.log('Radar fetch already running. Skipping this update.');
+        console.log('Radar fetch already running. Skipping.');
         return false;
     }
 
@@ -58,25 +59,20 @@ async function fetchRadar() {
             }
         );
 
-        // Allow time for the radar map and tiles to render.
         await new Promise(resolve => setTimeout(resolve, 10000));
 
-        // Hide cookie banner if it appears.
         try {
             await page.evaluate(() => {
                 const cookie = document.querySelector(
                     '#cookiescript_accept'
                 );
 
-                if (cookie) {
-                    cookie.click();
-                }
+                if (cookie) cookie.click();
             });
         } catch (e) {
             console.log('No cookie popup found');
         }
 
-        // Capture the page.
         const screenshotBuffer = await page.screenshot({
             type: 'png'
         });
@@ -84,16 +80,17 @@ async function fetchRadar() {
         await page.close();
         page = null;
 
-        let img = await loadImage(screenshotBuffer);
+        const img = await loadImage(screenshotBuffer);
 
         const croppedWidth = img.width;
         const croppedHeight = img.height - CROP_BOTTOM_PX;
 
         if (croppedHeight <= 0) {
-            throw new Error('Crop size larger than image height');
+            throw new Error('Invalid crop size');
         }
 
-        let canvas = createCanvas(
+        // Original dimensions are preserved.
+        const canvas = createCanvas(
             croppedWidth,
             croppedHeight
         );
@@ -123,28 +120,39 @@ async function fetchRadar() {
         });
 
         const [date, time] = athensTime.split(', ');
-        const formatted = `${date} ${time}`;
 
-        ctx.fillText(formatted, 10, 30);
+        ctx.fillText(
+            `${date} ${time}`,
+            10,
+            30
+        );
 
-        // Save the image and wait for writing to finish.
-        await new Promise((resolve, reject) => {
-            const out = fs.createWriteStream(IMAGE_PATH);
-            const stream = canvas.createPNGStream();
-
-            stream.on('error', reject);
-            out.on('error', reject);
-
-            out.on('finish', () => {
-                console.log('Radar image saved successfully.');
-                resolve();
-            });
-
-            stream.pipe(out);
+        // Maximum PNG compression without resizing.
+        const imageBuffer = canvas.toBuffer('image/png', {
+            compressionLevel: 9
         });
 
-        img = null;
-        canvas = null;
+        const imageSizeKB = imageBuffer.length / 1024;
+
+        console.log(
+            `Radar image: ${imageSizeKB.toFixed(1)} KB ` +
+            `(${canvas.width}x${canvas.height}).`
+        );
+
+        if (imageBuffer.length > MAX_IMAGE_BYTES) {
+            console.warn(
+                'WARNING: Image exceeds 500 KB. ' +
+                'Original dimensions preserved.'
+            );
+        }
+
+        // Save the image atomically.
+        const tempPath = `${IMAGE_PATH}.tmp`;
+
+        await fs.promises.writeFile(tempPath, imageBuffer);
+        await fs.promises.rename(tempPath, IMAGE_PATH);
+
+        console.log('Radar image saved successfully.');
 
         return true;
 
@@ -176,37 +184,31 @@ async function fetchRadar() {
 }
 
 // Radar image endpoint.
-// Keep this route BEFORE express.static so the image gets its own cache policy.
+// Browser cache: 5 minutes.
+// Express handles ETag and Last-Modified.
 app.get('/radar-latest.png', (req, res) => {
     if (!fs.existsSync(IMAGE_PATH)) {
         return res.status(404).send('Image not found yet.');
     }
 
-    // The radar image is regenerated every 10 minutes.
-    // Cache it for 5 minutes, then revalidate using ETag / Last-Modified.
-    res.setHeader('Cache-Control', 'public, max-age=300, stale-while-revalidate=60');
+    res.setHeader(
+        'Cache-Control',
+        'public, max-age=300, must-revalidate'
+    );
 
-    res.sendFile(IMAGE_PATH, {
-        cacheControl: false,
-        etag: true,
-        lastModified: true
-    }, (err) => {
-        if (err) {
-            console.error('Error sending radar image:', err);
-            if (!res.headersSent) {
-                res.status(err.statusCode || 500).end();
-            }
-        }
-    });
+    res.sendFile(IMAGE_PATH);
 });
 
-// Serve the remaining static files without caching.
-// The radar image is handled by the dedicated route above.
+// Other static files.
 app.use(express.static(__dirname, {
-    setHeaders: (res) => {
-        res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
-        res.setHeader('Pragma', 'no-cache');
-        res.setHeader('Expires', '0');
+    index: false,
+    setHeaders: (res, filePath) => {
+        if (path.basename(filePath) !== 'radar-latest.png') {
+            res.setHeader(
+                'Cache-Control',
+                'public, max-age=3600'
+            );
+        }
     }
 }));
 
